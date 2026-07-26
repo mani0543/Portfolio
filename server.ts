@@ -1,11 +1,8 @@
 import express from 'express';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 // In-memory server store for contact messages & persistent portfolio state sync
 let contactMessages: Array<{
@@ -19,15 +16,90 @@ let contactMessages: Array<{
 
 let serverPortfolioData: any = null;
 
+// Admin credentials (backend source of truth; initialized from env with defaults)
+let adminCredentials = {
+  username: process.env.ADMIN_USERNAME || 'admin_portfolio',
+  password: process.env.ADMIN_PASSWORD || 'Portfolio@2026!Secure',
+};
+
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '50mb' }));
 
   // API Routes
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', serverTime: new Date().toISOString() });
+  });
+
+  // Admin Login Verification against backend credential store
+  app.post('/api/admin/login', (req, res) => {
+    try {
+      const { username, password } = req.body;
+      const userTrim = String(username || '').trim();
+      const passTrim = String(password || '').trim();
+
+      if (userTrim === adminCredentials.username && passTrim === adminCredentials.password) {
+        return res.json({
+          success: true,
+          message: 'Admin login verified on backend successfully.',
+          username: adminCredentials.username,
+        });
+      }
+
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid admin username or password.',
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Login verification failed on backend.',
+      });
+    }
+  });
+
+  // Admin Credentials Update (requires current credentials for security)
+  app.post('/api/admin/credentials', (req, res) => {
+    try {
+      const { currentUsername, currentPassword, newUsername, newPassword } = req.body;
+
+      const curUserTrim = String(currentUsername || '').trim();
+      const curPassTrim = String(currentPassword || '').trim();
+      const newUserTrim = String(newUsername || '').trim();
+      const newPassTrim = String(newPassword || '').trim();
+
+      if (curUserTrim !== adminCredentials.username || curPassTrim !== adminCredentials.password) {
+        return res.status(401).json({
+          success: false,
+          error: 'Current admin credentials are invalid. Cannot update.',
+        });
+      }
+
+      if (!newUserTrim || !newPassTrim) {
+        return res.status(400).json({
+          success: false,
+          error: 'New username and password cannot be empty.',
+        });
+      }
+
+      adminCredentials = {
+        username: newUserTrim,
+        password: newPassTrim,
+      };
+
+      return res.json({
+        success: true,
+        message: 'Admin credentials updated on backend successfully.',
+        username: adminCredentials.username,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update admin credentials on backend.',
+      });
+    }
   });
 
   // Get Server Portfolio Data
@@ -86,28 +158,36 @@ async function startServer() {
     if (!fileData) {
       return res.status(400).json({ success: false, error: 'No file data received.' });
     }
-    // Return the base64 data url directly as asset URL
     return res.json({ success: true, url: fileData, fileName: fileName || 'uploaded_image' });
   });
 
-  // Vite Middleware in Development vs Static Serve in Production
-  if (process.env.NODE_ENV !== 'production') {
+  // Frontend serving: use built dist if it exists, otherwise fall back to Vite middleware.
+  // This is robust regardless of NODE_ENV or start command (dev vs start vs preview).
+  const distPath = path.join(process.cwd(), 'dist');
+  const distIndexHtml = path.join(distPath, 'index.html');
+  if (fs.existsSync(distPath) && fs.existsSync(distIndexHtml)) {
+    console.log(`📦 Serving built frontend from ${distPath}`);
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(distIndexHtml);
+    });
+  } else {
+    console.log(`⚡ dist/ not found at ${distPath}, falling back to Vite dev middleware`);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
   }
 
-  const HOST = process.env.HOST || 'localhost';
+  // Bind to all network interfaces so Render (and other PaaS) port-detection works.
+  const HOST = process.env.HOST || '0.0.0.0';
+  const DISPLAY_HOST = HOST === '0.0.0.0' ? 'localhost' : HOST;
   app.listen(PORT, HOST, () => {
-    console.log(`🚀 Unified Frontend & Backend Server running at http://${HOST}:${PORT}`);
+    console.log(`🚀 Unified Frontend & Backend Server running at http://${DISPLAY_HOST}:${PORT}`);
+    if (HOST === '0.0.0.0') {
+      console.log(`   (listening on all interfaces; also reachable via machine IP on port ${PORT})`);
+    }
   });
 }
 
